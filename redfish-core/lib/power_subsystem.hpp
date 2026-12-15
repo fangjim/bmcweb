@@ -4,7 +4,6 @@
 
 #include "app.hpp"
 #include "async_resp.hpp"
-#include "dbus_singleton.hpp"
 #include "dbus_utility.hpp"
 #include "error_messages.hpp"
 #include "generated/enums/resource.hpp"
@@ -15,6 +14,7 @@
 #include "registries/privilege_registry.hpp"
 #include "utils/chassis_utils.hpp"
 #include "utils/dbus_utils.hpp"
+#include "utils/power_utils.hpp"
 
 #include <asm-generic/errno.h>
 
@@ -23,6 +23,7 @@
 #include <boost/beast/http/verb.hpp>
 #include <boost/system/error_code.hpp>
 #include <boost/url/format.hpp>
+#include <nlohmann/json.hpp>
 #include <sdbusplus/unpack_properties.hpp>
 
 #include <cstdint>
@@ -35,71 +36,6 @@
 
 namespace redfish
 {
-
-inline void getPowerSubsystemAllocation(
-    const std::shared_ptr<bmcweb::AsyncResp>& asyncResp)
-{
-    // Get max from CapLimit
-    dbus::utility::getProperty<uint32_t>(
-        *crow::connections::systemBus, "org.open_power.OCC.Control",
-        "/xyz/openbmc_project/control/host0/power_cap_limits",
-        "xyz.openbmc_project.Control.Power.CapLimits", "MaxPowerCapValue",
-        [asyncResp](const boost::system::error_code& ec, uint32_t maxCap) {
-            if (ec)
-            {
-                if (ec.value() != EBADR)
-                {
-                    BMCWEB_LOG_ERROR("DBUS response error: {}", ec.value());
-                    messages::internalError(asyncResp->res);
-                }
-                return;
-            }
-            asyncResp->res.jsonValue["Allocation"]["AllocatedWatts"] = maxCap;
-            asyncResp->res.jsonValue["Allocation"]["RequestedWatts"] = maxCap;
-
-            // Get power cap enable status and the cap (if set)
-            dbus::utility::getAllProperties(
-                *crow::connections::systemBus, "xyz.openbmc_project.Settings",
-                "/xyz/openbmc_project/control/host0/power_cap",
-                "xyz.openbmc_project.Control.Power.Cap",
-                [asyncResp](
-                    const boost::system::error_code& ec2,
-                    const dbus::utility::DBusPropertiesMap& propertiesList) {
-                    if (ec2)
-                    {
-                        if (ec2.value() != EBADR)
-                        {
-                            BMCWEB_LOG_ERROR("DBUS response error: {}",
-                                             ec2.value());
-                            messages::internalError(asyncResp->res);
-                        }
-                        return;
-                    }
-
-                    const uint32_t* powerCap = nullptr;
-                    const bool* powerCapEnable = nullptr;
-                    const bool success = sdbusplus::unpackPropertiesNoThrow(
-                        dbus_utils::UnpackErrorPrinter(), propertiesList,
-                        "PowerCap", powerCap, "PowerCapEnable", powerCapEnable);
-
-                    if (!success)
-                    {
-                        messages::internalError(asyncResp->res);
-                        return;
-                    }
-
-                    if ((powerCap != nullptr) && (powerCapEnable != nullptr))
-                    {
-                        if (*powerCapEnable)
-                        {
-                            asyncResp->res
-                                .jsonValue["Allocation"]["AllocatedWatts"] =
-                                *powerCap;
-                        }
-                    }
-                });
-        });
-}
 
 /**
  * @brief Sums the PowerCapacityWatts of the power supplies in a chassis.
@@ -236,6 +172,101 @@ inline void getPowerSubsystemCapacity(
         std::bind_front(afterGetPowerSupplies, asyncResp));
 }
 
+inline void afterGetAllocationPowerCapProperties(
+    const std::shared_ptr<bmcweb::AsyncResp>& asyncResp,
+    const boost::system::error_code& ec,
+    const dbus::utility::DBusPropertiesMap& properties)
+{
+    if (ec)
+    {
+        if (ec.value() != EBADR)
+        {
+            BMCWEB_LOG_ERROR("DBUS response error for Power.Cap: {}", ec);
+            messages::internalError(asyncResp->res);
+        }
+        return;
+    }
+
+    const uint32_t* maxPowerCapValue = nullptr;
+    const uint32_t* powerCap = nullptr;
+    const bool* powerCapEnable = nullptr;
+
+    const bool success = sdbusplus::unpackPropertiesNoThrow(
+        dbus_utils::UnpackErrorPrinter(), properties, "MaxPowerCapValue",
+        maxPowerCapValue, "PowerCap", powerCap, "PowerCapEnable",
+        powerCapEnable);
+
+    if (!success)
+    {
+        messages::internalError(asyncResp->res);
+        return;
+    }
+
+    constexpr uint32_t invalidPowerCapValue =
+        std::numeric_limits<uint32_t>::max();
+
+    nlohmann::json::object_t allocation;
+
+    // RequestedWatts is the maximum power cap.
+    if (maxPowerCapValue != nullptr &&
+        *maxPowerCapValue != invalidPowerCapValue)
+    {
+        allocation["RequestedWatts"] = *maxPowerCapValue;
+    }
+
+    // AllocatedWatts is the user power cap if it is enabled, otherwise the
+    // maximum power cap.
+    const uint32_t* allocated = maxPowerCapValue;
+    if (powerCapEnable != nullptr && *powerCapEnable)
+    {
+        allocated = powerCap;
+    }
+    if (allocated != nullptr && *allocated != invalidPowerCapValue)
+    {
+        allocation["AllocatedWatts"] = *allocated;
+    }
+
+    if (!allocation.empty())
+    {
+        asyncResp->res.jsonValue["Allocation"] = std::move(allocation);
+    }
+}
+
+inline void afterGetAllocationPowerCapObject(
+    const std::shared_ptr<bmcweb::AsyncResp>& asyncResp,
+    const boost::system::error_code& ec, const std::string& service,
+    const std::string& controlPath)
+{
+    if (ec)
+    {
+        if (ec.value() != EBADR)
+        {
+            BMCWEB_LOG_ERROR("D-Bus response error {}", ec);
+            messages::internalError(asyncResp->res);
+        }
+        return;
+    }
+
+    if (service.empty() || controlPath.empty())
+    {
+        BMCWEB_LOG_DEBUG("No Power.Cap control object");
+        return;
+    }
+
+    dbus::utility::getAllProperties(
+        service, controlPath, "xyz.openbmc_project.Control.Power.Cap",
+        std::bind_front(afterGetAllocationPowerCapProperties, asyncResp));
+}
+
+inline void getPowerSubsystemAllocation(
+    const std::shared_ptr<bmcweb::AsyncResp>& asyncResp,
+    const std::string& chassisPath)
+{
+    power_utils::getPowerCapObject(
+        asyncResp, chassisPath,
+        std::bind_front(afterGetAllocationPowerCapObject, asyncResp));
+}
+
 inline void doPowerSubsystemCollection(
     const std::shared_ptr<bmcweb::AsyncResp>& asyncResp,
     const std::string& chassisId,
@@ -261,8 +292,6 @@ inline void doPowerSubsystemCollection(
     asyncResp->res.jsonValue["PowerSupplies"]["@odata.id"] =
         boost::urls::format(
             "/redfish/v1/Chassis/{}/PowerSubsystem/PowerSupplies", chassisId);
-
-    getPowerSubsystemAllocation(asyncResp);
 }
 
 inline void handlePowerSubsystemCollectionHead(
@@ -303,6 +332,7 @@ inline void afterGetValidChassisPathForGet(
     // D-Bus lookups live here, not in doPowerSubsystemCollection, so that the
     // unit test for the static properties does not need a D-Bus connection.
     getPowerSubsystemCapacity(asyncResp, chassisId);
+    getPowerSubsystemAllocation(asyncResp, *validChassisPath);
 }
 
 inline void handlePowerSubsystemCollectionGet(
